@@ -12,7 +12,7 @@
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -49,6 +49,50 @@ try {
   // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
   console.error(refusalReport(out, 'game', caps, err));
   process.exitCode = 1;
+}
+
+// buildDossier wrote a dossier: before this run calls itself done, re-read that file and check it against the
+// kit's own numbers (verifyDossier below). A refusal above already set the exit code, so this only runs on success.
+if (process.exitCode !== 1) verifyDossier(out, here, caps);
+
+/**
+ * A second, independent pass over the dossier this run just wrote, added for this entry. buildDossier already
+ * refuses an entry that breaks the caps, but it judges the files as it finds them; this pass reads the finished
+ * dossier.json back and checks what actually landed in the output: the file exists and parses, its image list
+ * matches shots.json (the kit's shot list beside this file) name for name, every copied screenshot is within
+ * the per-image cap, and the dossier's source text is within the text cap. Any failure throws, so a copy that
+ * went wrong on the way to the output fails the run loudly instead of reaching the judge quietly.
+ */
+function verifyDossier(outDir: string, kitDir: string, caps: DossierCaps): void {
+  const dossierPath = join(outDir, 'dossier.json');
+  if (!existsSync(dossierPath)) throw new Error(`verify: ${dossierPath} is missing: the run wrote no dossier`);
+  let doc: { text?: unknown; images?: unknown };
+  try {
+    doc = JSON.parse(readFileSync(dossierPath, 'utf8')) as { text?: unknown; images?: unknown };
+  } catch (err) {
+    throw new Error(`verify: dossier.json does not parse (${(err as Error).message})`);
+  }
+  const shots = JSON.parse(readFileSync(join(kitDir, 'shots.json'), 'utf8')) as { name: string }[];
+  if (!Array.isArray(doc.images)) throw new Error('verify: dossier.json has no images list');
+  const listed = doc.images.map((img) => (img as { name?: unknown }).name);
+  const expected = shots.map((s) => s.name).sort();
+  const actual = [...listed].sort();
+  if (actual.length !== expected.length || actual.some((name, i) => name !== expected[i])) {
+    throw new Error(`verify: dossier.json images (${listed.join(', ')}) do not match shots.json (${expected.join(', ')})`);
+  }
+  const maxShotBytes = caps.screenshots?.max_bytes ?? 262144;
+  for (const name of expected) {
+    const file = join(outDir, 'screenshots', name);
+    if (!existsSync(file)) throw new Error(`verify: screenshots/${name} was not copied to the output`);
+    const bytes = lstatSync(file).size;
+    if (bytes > maxShotBytes) throw new Error(`verify: screenshots/${name} is ${bytes} bytes, over the ${maxShotBytes}-byte cap`);
+  }
+  if (typeof doc.text !== 'string') throw new Error('verify: dossier.json has no source-text block');
+  const textBytes = Buffer.byteLength(doc.text);
+  if (textBytes > caps.text_max_bytes) {
+    throw new Error(`verify: the dossier's source text is ${textBytes} bytes, over the ${caps.text_max_bytes}-byte cap`);
+  }
+  console.log(`verify: dossier.json ok: ${expected.length} screenshots, source text ${textBytes} of ${caps.text_max_bytes} bytes`);
 }
 
 // ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
